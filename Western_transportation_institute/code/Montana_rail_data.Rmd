@@ -1,0 +1,1342 @@
+---
+title: "Montana_rail_data"
+author: "Cooper Brueck"
+date: "2026-02-28"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+Overview: 
+
+This project aims to summarize the currently employment condition in the rail sector for the state of Montana. Major data sets come from occupation and employment statistics from the BLS. The complete research data set is merged with the Montana specific occupational breakdown. However the majority of the report relies on the research data set. 
+
+This file is broken into the following code chunks. Section 1 reads in downloaded data from various sources. Section 2 cleans each data set and converts to tidy format. Section 3 identify a primary key and sets up the merge. Sections 4 merges the data. Sections 5 summary tables. Section 6 saves stored results to the correct directory. section 7 creates summary figures on current conditions and stores them. Section 8 creates summary figures on future projections and stores them.
+
+
+Section 1
+
+```{r}
+# Load libraries
+library(readr)
+library(readxl)
+
+# Load long term occupational projections from https://projectionscentral.org/longterm
+
+longterm_data <- read_csv("C:/Users/coope/OneDrive/Western_transportation_institute/Data/longterm_stfips-30_885_occupations.csv")
+
+# Load Soc occupational report from BLS.
+
+oes_report <- read_excel("C:/Users/coope/OneDrive/Western_transportation_institute/Data/OES_Report.xlsx", skip = 4)
+
+# Load NAICS occupational research report may 2024 BLS.
+
+oes_research <- read_excel("C:/Users/coope/OneDrive/Western_transportation_institute/Data/oes_research_2024_allsectors.xlsx")
+
+names(oes_report)
+names(longterm_data)
+```
+
+
+Section 2
+
+```{r}
+
+# Overview: Clean covert to tidy and merge data sets
+
+# Load Packages
+library(dplyr)
+library(janitor)
+library(stringr)
+
+# --- A) research dataset: clean names + fix the weird ...28 column ---
+oes_research <- oes_research |>
+  clean_names() |>                      # e.g., "Occupation (SOC code)" -> occupation_soc_code
+  rename(unknown_28 = x28) |>           # clean_names turns "...28" into x28
+  mutate(across(everything(), ~ if (is.character(.x)) str_squish(.x) else .x))
+
+# --- B) report dataset: clean names ---
+oes_report <- oes_report |>
+  clean_names() |>
+  mutate(across(everything(), ~ if (is.character(.x)) str_squish(.x) else .x))
+
+# match key variable names to match research data set
+oes_report <- oes_report |>
+  rename(
+    occ_code  = occupation_soc_code,
+    tot_emp   = employment_1,
+    emp_prse  = employment_percent_relative_standard_error_3,
+    h_mean    = hourly_mean_wage,
+    a_mean    = annual_mean_wage_2,
+    mean_prse = wage_percent_relative_standard_error_3,
+    h_pct10   = hourly_10th_percentile_wage,
+    h_pct25   = hourly_25th_percentile_wage,
+    h_median  = hourly_median_wage,
+    h_pct75   = hourly_75th_percentile_wage,
+    h_pct90   = hourly_90th_percentile_wage,
+    a_pct10   = annual_10th_percentile_wage_2,
+    a_pct25   = annual_25th_percentile_wage_2,
+    a_median  = annual_median_wage_2,
+    a_pct75   = annual_75th_percentile_wage_2,
+    a_pct90   = annual_90th_percentile_wage_2
+  )
+
+# Clean Report data set and prepare for merge
+# seperate title from code and create a new column for title
+
+oes_report <- oes_report |>
+  mutate(
+    occ_title = str_trim(str_remove(occ_code, "\\s*\\(\\d{2}-\\d{4}\\)\\s*$")),
+    occ_code  = str_extract(occ_code, "\\d{2}-\\d{4}")
+  )
+
+# How many missing occ_codes?
+sum(is.na(oes_report$occ_code))
+
+# Look at the rows where occ_code is NA
+oes_report |> 
+  filter(is.na(occ_code)) |> 
+  select(occ_code, occ_title) |> 
+  head(30)
+
+# remove N/a as they contain no data
+oes_report <- oes_report |>
+  filter(tolower(occ_code) != "n/a")
+
+# Clean Research data set and prepare for merge
+
+oes_research_montana <- oes_research |>
+  filter(area_title == "Montana")
+
+
+```
+
+section 3:
+
+```{r}
+#---------------------------------------------
+#FIND PRIMARY KEYS
+
+check_key <- function(df, keys) {
+  df |>
+    count(across(all_of(keys)), name = "n") |>
+    summarise(
+      rows = nrow(df),
+      distinct_keys = n(),
+      duplicates = sum(n > 1),
+      duplicate_rows = sum(pmax(n - 1, 0))
+    )
+}
+# fIND PRIMARY KEY FOR REPORT DATA
+check_key(oes_report,("occ_code")) # occ_code is a primary key for report data
+
+
+# FIND PRIMARY KEY FOR MONTANA RESEARCH DATA
+
+check_key(oes_research_montana, c("occ_code"))
+check_key(oes_research_montana, c("area", "occ_code"))
+check_key(oes_research_montana, c("area", "naics", "occ_code"))
+check_key(oes_research_montana, c("area", "naics", "i_group", "occ_code")) # This is the correct key
+
+```
+
+section 4:
+
+```{r}
+# Standardize occ_codes arcross two data sets
+standardize_soc <- function(x) {
+  x <- str_trim(x)
+  x <- str_to_lower(x)
+  x <- str_replace_all(x, "[–—−]", "-")     # normalize weird dashes
+  str_extract(x, "\\b\\d{2}-\\d{4}\\b")     # keep only SOC pattern
+}
+
+oes_report <- oes_report |>
+  mutate(occ_code = standardize_soc(occ_code))
+
+oes_research_montana <- oes_research_montana |>
+  mutate(occ_code = standardize_soc(occ_code))
+
+# Check number of intersections
+intersect(
+  unique(oes_report$occ_code),
+  unique(oes_research_montana$occ_code)
+) |> length()
+
+# Identify why occ_codes dont fully match
+
+missing_in_research <- setdiff(unique(oes_report$occ_code),
+                               unique(oes_research_montana$occ_code))
+
+missing_in_report <- setdiff(unique(oes_research_montana$occ_code),
+                             unique(oes_report$occ_code))
+
+length(missing_in_research)
+head(missing_in_research, 50)
+
+length(missing_in_report)
+head(missing_in_report, 50)
+
+# Informnation that does not match is not relevant to rail industries
+
+# Proceed with the merge
+merged_data <- oes_research_montana |>
+  left_join(
+    oes_report,
+    by = "occ_code",
+    suffix = c("_research", "_report")
+  )
+#Check how merge went
+nrow(merged_data)
+sum(is.na(merged_data$tot_emp_report))
+# Check is unmerged occ matter they dont't
+merged_data |>
+  filter(is.na(tot_emp_report)) |>
+  select(occ_code, occ_title_research, naics, naics_title, i_group) |>
+  distinct()
+
+```
+
+section 5:
+
+```{r}
+montana_rail <- merged_data |>
+  filter(naics == "482000")
+rail_full_summary <- merged_data |>
+  filter(naics == "482000") |>
+  select(
+    occ_code,
+    occ_title_research,
+    
+    # Employment
+    tot_emp_research,
+    pct_total,
+    employment_per_1_000_jobs,
+    location_quotient,
+    
+    # Wage levels (Research)
+    h_mean_research,
+    a_mean_research,
+    h_median_research,
+    a_median_research,
+
+    # Precision measures
+    emp_prse_research,
+    mean_prse_research
+  ) |>
+  arrange(desc(tot_emp_research))
+
+rail_full_summary
+
+rail_occ_codes <- unique(montana_rail$occ_code)
+
+rail_longterm <- longterm_data |>
+  filter(OccCode %in% rail_occ_codes)
+
+rail_projection_summary <- rail_longterm |>
+  select(
+    OccCode,
+    Title,
+    Base,
+    Projected,
+    Change,
+    PercentChange,
+    AvgAnnualOpenings,
+    BaseYear,
+    ProjYear
+  ) |>
+  arrange(desc(PercentChange))
+
+rail_projection_summary
+```
+
+section 6:
+
+```{r}
+# save results
+library(openxlsx)
+write.xlsx(
+  rail_full_summary,
+  "C:/Users/coope/OneDrive/Western_transportation_institute/Results/montana_rail_summary.xlsx",
+  rowNames = FALSE
+)
+
+write.xlsx(
+  rail_projection_summary,
+  "C:/Users/coope/OneDrive/Western_transportation_institute/Results/montana_rail_longterm_projection.xlsx",
+  rowNames = FALSE
+)
+```
+
+Section 7: 
+
+```{r}
+library(tidyverse)
+library(ggplot2)
+
+rail_full_summary <- rail_full_summary |>
+  mutate(
+    tot_emp_research   = parse_number(as.character(tot_emp_research)),
+    location_quotient  = parse_number(as.character(location_quotient)),
+    a_mean_research    = parse_number(as.character(a_mean_research)),
+    pct_total          = parse_number(as.character(pct_total)))
+
+# Set output folder
+fig_path <- "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures"
+
+# 1. Top Rail Occupations by Employment
+p1 <- rail_full_summary %>%
+  arrange(desc(tot_emp_research)) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(occ_code, tot_emp_research),
+             y = tot_emp_research)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top Rail-Related Occupations by Employment in Montana",
+    x = "",
+    y = "Total Employment"
+  ) +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "top_rail_occupations_employment.png"),
+  plot = p1,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+# 2. Location Quotient by Occupation
+p2 <- rail_full_summary %>%
+  arrange(desc(location_quotient)) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(occ_code, location_quotient),
+             y = location_quotient)) +
+  geom_col(fill = "darkred") +
+  coord_flip() +
+  labs(
+    title = "Rail Occupations with Highest Location Quotients in Montana",
+    x = "",
+    y = "Location Quotient"
+  ) +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "rail_location_quotients.png"),
+  plot = p2,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+# 3. Wage vs Employment Scatter Plot
+p3 <- ggplot(rail_full_summary,
+             aes(x = tot_emp_research,
+                 y = a_mean_research,
+                 color = occ_code)) +
+  geom_point(size = 3, alpha = 0.8) +
+  labs(
+    title = "Employment vs Mean Annual Wage for Rail Occupations in Montana",
+    x = "Total Employment",
+    y = "Mean Annual Wage ($)",
+    color = "Occupation Code"
+  ) +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "wage_vs_employment_scatter.png"),
+  plot = p3,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+# 4. Bubble Plot: Specialization vs Employment
+p4 <- ggplot(rail_full_summary,
+             aes(x = tot_emp_research,
+                 y = location_quotient,
+                 size = pct_total,
+                 color = occ_code)) +
+  geom_point(alpha = 0.7) +
+  labs(
+    title = "Montana Rail Occupations: Employment and Industry Specialization",
+    x = "Total Employment",
+    y = "Location Quotient",
+    size = "Share of Employment",
+    color = "Occupation Code"
+  ) +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "specialization_vs_employment_bubble.png"),
+  plot = p4,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+# 5. Mean Annual Wage by Occupation
+p5 <- ggplot(rail_full_summary,
+             aes(x = reorder(occ_code, a_mean_research),
+                 y = a_mean_research)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Mean Annual Wage by Rail Occupation in Montana",
+    x = "Occupation Code",
+    y = "Mean Annual Wage ($)"
+  ) +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "mean_annual_wage_by_occupation.png"),
+  plot = p5,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+
+# Occupation code lookup table
+occ_code_table <- rail_full_summary %>%
+  select(occ_code, occ_title_research) %>%
+  distinct() %>%
+  arrange(occ_code)
+
+write_csv(
+  occ_code_table,
+  file.path(fig_path, "occupation_code_lookup_table.csv")
+)
+
+p1
+p2
+p3
+p4
+p5
+```
+section 8:
+
+```{r}
+library(tidyverse)
+library(ggplot2)
+
+# 1. Occupations with the largest projected job gains
+p_long_1 <- rail_longterm %>%
+  arrange(desc(Change)) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(OccCode, Change), y = Change)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top Rail-Related Occupations by Projected Employment Growth",
+    x = "Occupation Code",
+    y = "Projected Change in Employment"
+  ) +
+  theme_minimal()
+
+p_long_1
+
+# 2. Occupations with the fastest percent growth
+p_long_2 <- rail_longterm %>%
+  arrange(desc(PercentChange)) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(OccCode, PercentChange), y = PercentChange)) +
+  geom_col(fill = "darkgreen") +
+  coord_flip() +
+  labs(
+    title = "Fastest-Growing Rail-Related Occupations in Montana",
+    x = "Occupation Code",
+    y = "Percent Change"
+  ) +
+  theme_minimal()
+
+p_long_2
+
+# 3. Occupations with the most average annual openings
+p_long_3 <- rail_longterm %>%
+  arrange(desc(AvgAnnualOpenings)) %>%
+  slice_head(n = 10) %>%
+  ggplot(aes(x = reorder(OccCode, AvgAnnualOpenings), y = AvgAnnualOpenings)) +
+  geom_col(fill = "firebrick") +
+  coord_flip() +
+  labs(
+    title = "Rail-Related Occupations with the Most Average Annual Openings",
+    x = "Occupation Code",
+    y = "Average Annual Openings"
+  ) +
+  theme_minimal()
+
+p_long_3
+
+# 4. Base employment vs projected employment
+rail_longterm_long <- rail_longterm %>%
+  select(OccCode, Base, Projected) %>%
+  pivot_longer(cols = c(Base, Projected),
+               names_to = "Period",
+               values_to = "Employment")
+
+p_long_4 <- rail_longterm_long %>%
+  ggplot(aes(x = reorder(OccCode, Employment), y = Employment, fill = Period)) +
+  geom_col(position = "dodge") +
+  coord_flip() +
+  labs(
+    title = "Current and Projected Employment for Rail-Related Occupations",
+    x = "Occupation Code",
+    y = "Employment"
+  ) +
+  theme_minimal()
+
+p_long_4
+
+# 5. Growth vs annual openings scatter plot
+p_long_5 <- ggplot(rail_longterm,
+                   aes(x = Change,
+                       y = AvgAnnualOpenings,
+                       color = OccCode)) +
+  geom_point(size = 3, alpha = 0.8) +
+  labs(
+    title = "Projected Growth vs Average Annual Openings",
+    x = "Projected Employment Change",
+    y = "Average Annual Openings",
+    color = "Occupation Code"
+  ) +
+  theme_minimal()
+
+p_long_5
+
+# 6. Percent growth vs base employment bubble plot
+p_long_6 <- ggplot(rail_longterm,
+                   aes(x = Base,
+                       y = PercentChange,
+                       size = AvgAnnualOpenings,
+                       color = OccCode)) +
+  geom_point(alpha = 0.7) +
+  labs(
+    title = "Projected Growth of Rail Occupations in Montana",
+    x = "Base Employment",
+    y = "Percent Change",
+    size = "Avg. Annual Openings",
+    color = "Occupation Code"
+  ) +
+  theme_minimal()
+# Tables of code keys
+p_long_6
+longterm_code_table <- rail_longterm %>%
+  select(OccCode, Title) %>%
+  distinct() %>%
+  arrange(OccCode)
+
+longterm_code_table
+```
+
+```{r}
+
+# Clean + final rail occupation table
+
+rail_table <- merged_data |>
+  mutate(
+    tot_emp_research = as.numeric(tot_emp_research)
+  ) |>
+  filter(occ_code != "00-0000") |>
+
+  # identify rail-relevant occupations
+  group_by(occ_code, occ_title_research) |>
+  mutate(is_rail_occ = any(naics == "482000")) |>
+  ungroup() |>
+  filter(is_rail_occ) |>
+
+  # total employment across all industries
+  group_by(occ_code, occ_title_research) |>
+  summarize(
+    total_emp = sum(tot_emp_research, na.rm = TRUE),
+    rail_emp = sum(tot_emp_research[naics == "482000"], na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+
+  # compute proportions and percentages
+  mutate(
+    rail_proportion = rail_emp / total_emp,
+    rail_percent = rail_proportion * 100,
+    other_emp = total_emp - rail_emp,
+    other_proportion = other_emp / total_emp,
+    other_percent = other_proportion * 100
+  ) |>
+
+  # clean formatting
+  mutate(
+    rail_proportion = round(rail_proportion, 3),
+    rail_percent = round(rail_percent, 1),
+    other_proportion = round(other_proportion, 3),
+    other_percent = round(other_percent, 1)
+  ) |>
+
+  arrange(desc(rail_percent))
+
+industry_share <- oes_research |>
+  mutate(
+    tot_emp = as.numeric(tot_emp)
+  ) |>
+  filter(
+    area_title == "Montana",
+    occ_code == "00-0000",
+    nchar(naics) == 6   # 👈 THIS IS THE FIX
+  )
+
+industry_share <- industry_share |>
+  mutate(industry = case_when(
+    naics == "482000" ~ "Rail",
+    naics == "484000" ~ "Trucking",
+    naics == "485000" ~ "Transit",
+    naics == "488000" ~ "Support Activities",
+    naics == "493000" ~ "Warehousing",
+    naics == "237300" ~ "Highway Construction",
+    TRUE ~ "Other"
+  )) |>
+  group_by(industry) |>
+  summarize(
+    emp = sum(tot_emp, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    proportion = emp / sum(emp),
+    percent = proportion * 100,
+    proportion = round(proportion, 3),
+    percent = round(percent, 1)
+  ) |>
+  arrange(desc(percent))
+
+ggplot(industry_share, aes(x = reorder(industry, percent), y = percent)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Share of Transportation Employment by Industry in Montana",
+    x = "Industry",
+    y = "Percent of Employment"
+  )
+
+```
+```{r}
+# ---- LOAD LIBRARY ----
+library(openxlsx)
+
+# ---- SET PATHS ----
+tables_path  <- "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Tables"
+figures_path <- "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures"
+
+# ---- SAVE TABLES AS EXCEL ----
+write.xlsx(industry_share,
+           file = file.path(tables_path, "Task_Figure4_MT_Industry_Employment_Share_Table.xlsx"),
+           rowNames = FALSE)
+
+write.xlsx(rail_table,
+           file = file.path(tables_path, "Task_Table24_MT_Rail_Occupation_Share_Table.xlsx"),
+           rowNames = FALSE)
+
+# ---- SAVE FIGURE (Figure 4) ----
+p <- ggplot(industry_share, aes(x = reorder(industry, percent), y = percent)) +
+  geom_col() +
+  coord_flip() +
+  labs(
+    title = "Share of Transportation Employment by Industry in Montana",
+    x = "Industry",
+    y = "Percent of Employment"
+  )
+
+ggsave(
+  filename = "Task_Figure4_MT_Industry_Employment_Share.png",
+  plot = p,
+  path = figures_path,
+  width = 8,
+  height = 6
+)
+```
+
+```{r}
+library(tidyverse)
+library(ggplot2)
+library(readr)
+library(scales)
+
+# Clean numeric columns and create a manual plotting label
+rail_full_summary <- rail_full_summary |>
+  mutate(
+    tot_emp_research   = parse_number(as.character(tot_emp_research)),
+    location_quotient  = parse_number(as.character(location_quotient)),
+    a_mean_research    = parse_number(as.character(a_mean_research)),
+    pct_total          = parse_number(as.character(pct_total)),
+    occ_code           = as.character(occ_code),
+    occ_title_research = as.character(occ_title_research),
+    occ_label = case_when(
+      occ_title_research == "Locomotive Engineers" ~ paste0("Locomotive Engineers (", occ_code, ")"),
+      occ_title_research == "Office and Administrative Support Occupations" ~ paste0("Admin Support (", occ_code, ")"),
+      occ_title_research == "First-Line Supervisors of Transportation and Material Moving Workers, Except Aircraft Cargo Handling Supervisors" ~ paste0("Supervisors (Transport) (", occ_code, ")"),
+      occ_title_research == "Management Occupations" ~ paste0("Management (", occ_code, ")"),
+      occ_title_research == "Installation, Maintenance, and Repair Occupations" ~ paste0("Maintenance & Repair (", occ_code, ")"),
+      occ_title_research == "Construction and Extraction Occupations" ~ paste0("Construction (", occ_code, ")"),
+      occ_title_research == "All Occupations" ~ paste0("All Occupations (", occ_code, ")"),
+      occ_title_research == "Transportation and Material Moving Occupations" ~ paste0("Transport & Material Moving (", occ_code, ")"),
+      occ_title_research == "Rail-Track Laying and Maintenance Equipment Operators" ~ paste0("Track Equipment Operators (", occ_code, ")"),
+      occ_title_research == "Railroad Conductors and Yardmasters" ~ paste0("Conductors & Yardmasters (", occ_code, ")"),
+      TRUE ~ paste0(occ_title_research, " (", occ_code, ")")
+    ),
+    major_group = substr(occ_code, 1, 2),
+    sort_level = case_when(
+      occ_code == "00-0000" ~ 1,
+      grepl("^[0-9]{2}-0000$", occ_code) ~ 2,
+      TRUE ~ 3
+    )
+  ) |>
+  arrange(major_group, sort_level, occ_code)
+
+# Set output folder
+fig_path <- "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures"
+
+# Common theme for horizontal bar charts
+base_theme <- theme_minimal() +
+  theme(
+    axis.text.y = element_text(size = 10),
+    legend.position = "right"
+  )
+
+# Make factor once so graphs use the same order
+rail_full_summary <- rail_full_summary |>
+  mutate(
+    occ_label = factor(occ_label, levels = unique(occ_label))
+  )
+
+# Separate data for employment plot only, dropping All Occupations
+rail_employment_plot <- rail_full_summary |>
+  filter(occ_title_research != "All Occupations") |>
+  mutate(
+    occ_label = forcats::fct_reorder(occ_label, tot_emp_research)
+  )
+
+# Reorder for other bar charts
+rail_lq_plot <- rail_full_summary |>
+  mutate(
+    occ_label = forcats::fct_reorder(occ_label, location_quotient)
+  )
+
+rail_wage_plot <- rail_full_summary |>
+  mutate(
+    occ_label = forcats::fct_reorder(occ_label, a_mean_research)
+  )
+
+# 1. Employment
+p1 <- ggplot(rail_employment_plot, aes(x = occ_label, y = tot_emp_research)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Rail-Related Occupations by Employment in Montana",
+    x = "",
+    y = "Total Employment"
+  ) +
+  base_theme
+
+ggsave(
+  filename = file.path(fig_path, "top_rail_occupations_employment.pdf"),
+  plot = p1,
+  width = 12,
+  height = 8
+)
+
+# 2. Location quotient
+p2 <- ggplot(rail_lq_plot, aes(x = occ_label, y = location_quotient)) +
+  geom_col(fill = "darkred") +
+  geom_hline(yintercept = 1, linetype = "dashed") +
+  coord_flip() +
+  labs(
+    title = "Location Quotient by Rail Occupation in Montana",
+    x = "",
+    y = "Location Quotient"
+  ) +
+  base_theme
+
+ggsave(
+  filename = file.path(fig_path, "rail_location_quotients.pdf"),
+  plot = p2,
+  width = 12,
+  height = 8
+)
+
+# 3. Wage vs employment scatter
+p3 <- ggplot(
+  rail_full_summary,
+  aes(
+    x = tot_emp_research,
+    y = a_mean_research,
+    color = occ_label
+  )
+) +
+  geom_point(size = 3, alpha = 0.8) +
+  labs(
+    title = "Employment vs Mean Annual Wage for Rail Occupations in Montana",
+    x = "Total Employment",
+    y = "Mean Annual Wage ($)",
+    color = "Occupation"
+  ) +
+  scale_y_continuous(labels = dollar_format()) +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "wage_vs_employment_scatter.pdf"),
+  plot = p3,
+  width = 10,
+  height = 7
+)
+
+# 4. Bubble plot
+p4 <- ggplot(
+  rail_full_summary,
+  aes(
+    x = tot_emp_research,
+    y = location_quotient,
+    size = pct_total,
+    color = occ_label
+  )
+) +
+  geom_point(alpha = 0.7) +
+  labs(
+    title = "Montana Rail Occupations: Employment and Industry Specialization",
+    x = "Total Employment",
+    y = "Location Quotient",
+    size = "Share of Employment",
+    color = "Occupation"
+  ) +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "specialization_vs_employment_bubble.pdf"),
+  plot = p4,
+  width = 10,
+  height = 7
+)
+
+# 5. Mean annual wage
+p5 <- ggplot(rail_wage_plot, aes(x = occ_label, y = a_mean_research)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Mean Annual Wage by Rail Occupation in Montana",
+    x = "",
+    y = "Mean Annual Wage ($)"
+  ) +
+  scale_y_continuous(labels = dollar_format()) +
+  base_theme
+
+ggsave(
+  filename = file.path(fig_path, "mean_annual_wage_by_occupation.pdf"),
+  plot = p5,
+  width = 12,
+  height = 8
+)
+
+# Optional lookup table
+occ_code_table <- rail_full_summary |>
+  select(occ_code, occ_title_research, occ_label, major_group, sort_level) |>
+  distinct()
+
+write_csv(
+  occ_code_table,
+  file.path(fig_path, "occupation_code_lookup_table.csv")
+)
+
+p1
+p2
+p3
+p4
+p5
+
+rail_full_summary$occ_title_research
+```
+```{r}
+# New Industry Share graph
+
+library(dplyr)
+library(ggplot2)
+library(readr)
+library(stringr)
+library(scales)
+
+
+# Build employment totals for Transportation and Warehousing (48-49) plus Highway Construction (237300)
+# using all occupations only (OCC_CODE == "00-0000") and 6-digit NAICS to avoid double counting
+
+industry_share <- oes_research |>
+  mutate(
+    TOT_EMP = as.numeric(TOT_EMP),
+    NAICS = as.character(NAICS),
+    AREA_TITLE = as.character(AREA_TITLE),
+    OCC_CODE = as.character(OCC_CODE)
+  ) |>
+  filter(
+    AREA_TITLE == "Montana",
+    OCC_CODE == "00-0000",
+    nchar(NAICS) == 6,
+    substr(NAICS, 1, 2) %in% c("48", "49") | NAICS == "237300"
+  ) |>
+  mutate(
+    industry = case_when(
+      NAICS == "482000" ~ "Rail",
+      NAICS == "484000" ~ "Trucking",
+      NAICS == "485000" ~ "Transit",
+      NAICS == "488000" ~ "Support Activities",
+      NAICS == "493000" ~ "Warehousing",
+      NAICS == "237300" ~ "Highway Construction",
+      TRUE ~ "Other Transportation"
+    )
+  ) |>
+  group_by(industry) |>
+  summarise(
+    emp = sum(TOT_EMP, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    percent = 100 * emp / sum(emp)
+  ) |>
+  arrange(desc(percent))
+
+# Create legend labels with percentages
+industry_share <- industry_share |>
+  mutate(
+    label = paste0(industry, " (", round(percent, 1), "%)"),
+    label = factor(label, levels = label)   # preserves sorted order
+  )
+
+# Plot
+p_industry_share <- ggplot(
+  industry_share,
+  aes(x = "", y = percent, fill = label)
+) +
+  geom_col(width = 0.6) +
+  coord_flip() +
+  scale_fill_brewer(palette = "Dark2") +
+  labs(
+    title = "Share of Employment in Transportation and Related Industries in Montana",
+    subtitle = "Industry categories are based on NAICS codes:\nTransportation and Warehousing (48-49) + Highway Construction (237300).",
+    x = "",
+    y = "Percent of Employment",
+    fill = "Industry"
+  ) +
+  theme_minimal()
+p_industry_share
+
+ggsave(
+  filename = "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures/transportation_industry_share_montana.pdf",
+  plot = p_industry_share,
+  device = "pdf",
+  width = 10,
+  height = 5
+)
+```
+
+```{r}
+library(dplyr)
+library(stringr)
+
+# -------------------------------------------------
+# 1. Clean OES data
+# -------------------------------------------------
+ols_clean <- oes_report |>
+  mutate(
+    soc_code = str_extract(`Occupation (SOC code)`, "[0-9]{2}-[0-9]{4}"),
+    occupation_title = str_remove(`Occupation (SOC code)`, "\\s*\\([0-9]{2}-[0-9]{4}\\)") |> str_trim(),
+    employment_2015 = as.numeric(gsub(",", "", `Employment (1)`)),
+    annual_mean_wage = as.numeric(gsub("[\\$,]", "", `Annual mean wage (2)`))
+  ) |>
+  filter(!is.na(soc_code))
+
+# -------------------------------------------------
+# 2. Clean long-term projections data
+# -------------------------------------------------
+longterm_clean <- longterm_data |>
+  mutate(
+    soc_code = str_trim(OccCode),
+    employees_2012 = as.numeric(Base),
+    projected_employees_2022 = as.numeric(Projected),
+    projected_change = as.numeric(Change),
+    projected_growth_rate_2012_2022 = as.numeric(PercentChange),
+    projected_annual_new_positions = as.numeric(AvgAnnualOpenings)
+  ) |>
+  select(
+    soc_code,
+    employees_2012,
+    projected_employees_2022,
+    projected_change,
+    projected_growth_rate_2012_2022,
+    projected_annual_new_positions
+  )
+
+# -------------------------------------------------
+# 3. Merge datasets
+# -------------------------------------------------
+mt_occupations <- ols_clean |>
+  left_join(longterm_clean, by = "soc_code")
+
+# -------------------------------------------------
+# 4. Exact Table 13 SOC codes from the report
+# -------------------------------------------------
+table_13_codes <- c(
+  "53-1021",
+  "53-1031",
+  "53-3011",
+  "53-3021",
+  "53-3022",
+  "53-3031",
+  "53-3032",
+  "53-3033",
+  "53-3041",
+  "53-4011",
+  "53-4021",
+  "53-4031",
+  "53-4041",
+  "53-5011",
+  "53-5021",
+  "53-5022",
+  "53-5031",
+  "53-6011",
+  "53-6041",
+  "53-6051",
+  "53-6061",
+  "53-7011",
+  "53-7021",
+  "53-7032",
+  "53-7041",
+  "53-7051",
+  "53-7061",
+  "53-7062",
+  "53-7121",
+  "53-7199"
+)
+
+# -------------------------------------------------
+# 5. Exact Table 14 SOC codes from the report
+# -------------------------------------------------
+table_14_codes <- c(
+  "11-3071",
+  "11-9021",
+  "13-1041",
+  "13-1081",
+  "17-1022",
+  "17-2051",
+  "17-2121",
+  "17-2141",
+  "17-3011",
+  "17-3022",
+  "17-3029",
+  "17-3031",
+  "19-3051",
+  "19-4061",
+  "33-3052",
+  "33-9093",
+  "43-5011",
+  "43-5032",
+  "47-1011",
+  "47-2031",
+  "47-2051",
+  "47-2061",
+  "47-2071",
+  "47-2072",
+  "47-2073",
+  "47-2141",
+  "47-2151",
+  "47-2152",
+  "47-2171",
+  "47-2221",
+  "47-3015",
+  "47-4051",
+  "47-4061",
+  "47-4091",
+  "47-5031",
+  "49-1011",
+  "49-2093",
+  "49-2096",
+  "49-3021",
+  "49-3022",
+  "49-3023",
+  "49-3031",
+  "49-3042",
+  "49-3043",
+  "49-9071",
+  "49-9097"
+)
+
+# -------------------------------------------------
+# 6. Build Table 13
+# -------------------------------------------------
+table_13_mt <- mt_occupations |>
+  filter(soc_code %in% table_13_codes) |>
+  select(
+    soc_code,
+    occupation_title,
+    employment_2015,
+    annual_mean_wage,
+    employees_2012,
+    projected_employees_2022,
+    projected_annual_new_positions,
+    projected_growth_rate_2012_2022
+  ) |>
+  distinct(soc_code, .keep_all = TRUE) |>
+  arrange(soc_code) |>
+  rename(
+    `SOC Code` = soc_code,
+    `Occupation Title` = occupation_title,
+    `# of employees in Montana, 2015a` = employment_2015,
+    `Montana Average Annual Wage a` = annual_mean_wage,
+    `# of Employees, 2012b` = employees_2012,
+    `Projected # of Employees, 2022 b` = projected_employees_2022,
+    `Projected annual # of new positionsb` = projected_annual_new_positions,
+    `Projected Growth Rate 2012-2022b` = projected_growth_rate_2012_2022
+  )
+
+# -------------------------------------------------
+# 7. Build Table 14
+# -------------------------------------------------
+table_14_mt <- mt_occupations |>
+  filter(soc_code %in% table_14_codes) |>
+  select(
+    soc_code,
+    occupation_title,
+    employment_2015,
+    annual_mean_wage,
+    employees_2012,
+    projected_employees_2022,
+    projected_annual_new_positions,
+    projected_growth_rate_2012_2022
+  ) |>
+  distinct(soc_code, .keep_all = TRUE) |>
+  arrange(soc_code) |>
+  rename(
+    `SOC Code` = soc_code,
+    `Occupation Title` = occupation_title,
+    `# of employees in Montana, 2015a` = employment_2015,
+    `Montana Average Annual Wage a` = annual_mean_wage,
+    `# of Employees, 2012b` = employees_2012,
+    `Projected # of Employees, 2022 b` = projected_employees_2022,
+    `Projected annual # of new positionsb` = projected_annual_new_positions,
+    `Projected Growth Rate 2012-2022b` = projected_growth_rate_2012_2022
+  )
+
+# -------------------------------------------------
+# 8. View results
+# -------------------------------------------------
+table_13_mt
+table_14_mt
+
+education_lookup <- tibble::tibble(
+  soc_code = c(
+    # ---- Table 13 (SOC 53) ----
+    "53-1021","53-1031","53-3011","53-3021","53-3022","53-3031",
+    "53-3032","53-3033","53-3041","53-4011","53-4021","53-4031",
+    "53-4041","53-5011","53-5021","53-5022","53-5031","53-6011",
+    "53-6041","53-6051","53-6061","53-7011","53-7021","53-7032",
+    "53-7041","53-7051","53-7061","53-7062","53-7121","53-7199",
+
+    # ---- Table 14 ----
+    "11-3071","11-9021","13-1041","13-1081","17-1022","17-2051",
+    "17-2121","17-2141","17-3011","17-3022","17-3029","17-3031",
+    "19-3051","19-4061","33-3052","33-9093","43-5011","43-5032",
+    "47-1011","47-2031","47-2051","47-2061","47-2071","47-2072",
+    "47-2073","47-2141","47-2151","47-2152","47-2171","47-2221",
+    "47-3015","47-4051","47-4061","47-4091","47-5031","49-1011",
+    "49-2093","49-2096","49-3021","49-3022","49-3023","49-3031",
+    "49-3042","49-3043","49-9071","49-9097"
+  ),
+  education = c(
+    # ---- Table 13 ----
+    rep("High school diploma or equivalent", 10),
+    rep("Postsecondary nondegree award", 6),
+    rep("High school diploma or equivalent", 14),
+
+    # ---- Table 14 ----
+    "High school diploma or equivalent",
+    "Bachelor's degree",
+    "Bachelor's degree",
+    "Bachelor's degree",
+    "Bachelor's degree",
+    "Bachelor's degree",
+    "Bachelor's degree",
+    "Bachelor's degree",
+    "Associate's degree",
+    "Associate's degree",
+    "Associate's degree",
+    "Associate's degree",
+    "Bachelor's degree",
+    "Bachelor's degree",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent",
+    "Postsecondary nondegree award",
+    "Postsecondary nondegree award",
+    "Postsecondary nondegree award",
+    "Postsecondary nondegree award",
+    "Postsecondary nondegree award",
+    "Postsecondary nondegree award",
+    "Postsecondary nondegree award",
+    "Postsecondary nondegree award",
+    "High school diploma or equivalent",
+    "High school diploma or equivalent"
+  )
+)
+table_13_mt <- table_13_mt |>
+  left_join(education_lookup, by = c("SOC Code" = "soc_code"))
+
+table_14_mt <- table_14_mt |>
+  left_join(education_lookup, by = c("SOC Code" = "soc_code"))
+
+table_13_mt <- table_13_mt |>
+  relocate(education, .after = `Montana Average Annual Wage a`) |>
+  rename(`Typical Education Needed For Entry a` = education)
+
+table_14_mt <- table_14_mt |>
+  relocate(education, .after = `Montana Average Annual Wage a`) |>
+  rename(`Typical Education Needed For Entry a` = education)
+
+library(openxlsx)
+write.xlsx(table_13_mt, "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Tables/Table13_MT.xlsx", overwrite = TRUE)
+write.xlsx(table_14_mt, "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Tables/Table14_MT.xlsx", overwrite = TRUE)
+```
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(stringr)
+
+# ------------------------------------------------------------------------------
+# 1. Define the specific occupations you want to show separately
+# ------------------------------------------------------------------------------
+specific_occs <- c(
+  "53-4011",  # Locomotive Engineers
+  "47-4061",  # Track Equipment Operators
+  "53-4031",  # Conductors & Yardmasters
+  "53-1047"   # Supervisors (Transport)
+)
+
+# ------------------------------------------------------------------------------
+# 2. Create a helper for the 2-digit SOC major group
+# ------------------------------------------------------------------------------
+rail_employment_plot2 <- rail_employment_plot |>
+  mutate(
+    soc_major = str_sub(occ_code, 1, 2)
+  )
+
+# ------------------------------------------------------------------------------
+# 3. Pull out the broad aggregate categories you want to convert into "Other"
+#    These are the rows like 53-0000, 49-0000, 47-0000, etc.
+# ------------------------------------------------------------------------------
+major_groups <- rail_employment_plot2 |>
+  filter(str_detect(occ_code, "-0000$")) |>
+  select(
+    occ_code,
+    occ_label,
+    soc_major,
+    tot_emp_research
+  ) |>
+  rename(
+    group_code = occ_code,
+    group_label = occ_label,
+    group_total = tot_emp_research
+  )
+
+# ------------------------------------------------------------------------------
+# 4. Get the specific occupations and identify which 2-digit group they belong to
+# ------------------------------------------------------------------------------
+specific_rows <- rail_employment_plot2 |>
+  filter(occ_code %in% specific_occs)
+
+# ------------------------------------------------------------------------------
+# 5. Sum the specific occupations within each major group
+# ------------------------------------------------------------------------------
+specific_sums <- specific_rows |>
+  group_by(soc_major) |>
+  summarise(
+    specific_total = sum(tot_emp_research, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ------------------------------------------------------------------------------
+# 6. Create "Other" categories by subtracting specifics from each broad group total
+# ------------------------------------------------------------------------------
+other_rows <- major_groups |>
+  left_join(specific_sums, by = "soc_major") |>
+  mutate(
+    specific_total = coalesce(specific_total, 0),
+    other_total = group_total - specific_total,
+    occ_label = case_when(
+      soc_major == "53" ~ "Other Transport & Material Moving (53)",
+      soc_major == "49" ~ "Other Installation, Maintenance & Repair (49)",
+      soc_major == "47" ~ "Other Construction (47)",
+      soc_major == "43" ~ "Other Office & Admin Support (43)",
+      soc_major == "11" ~ "Other Management (11)",
+      TRUE ~ paste("Other", group_label)
+    )
+  ) |>
+  filter(other_total > 0) |>
+  transmute(
+    occ_code = paste0(soc_major, "-OTHER"),
+    occ_label,
+    tot_emp_research = other_total
+  )
+
+# ------------------------------------------------------------------------------
+# 7. Combine specific occupations with the newly created "Other" categories
+# ------------------------------------------------------------------------------
+plot_data <- bind_rows(
+  specific_rows |>
+    select(occ_code, occ_label, tot_emp_research),
+  other_rows
+) |>
+  arrange(desc(tot_emp_research)) |>
+  mutate(
+    occ_label = factor(occ_label, levels = occ_label)
+  )
+
+# ------------------------------------------------------------------------------
+# 8. Plot
+# ------------------------------------------------------------------------------
+p1 <- ggplot(plot_data, aes(x = occ_label, y = tot_emp_research)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Rail-Related Occupations by Employment in Montana",
+    x = "",
+    y = "Total Employment"
+  ) +
+  base_theme + 
+  theme(
+    axis.text.x = element_blank(),
+    axis.ticks.x = element_blank()
+  )
+
+ggsave(
+  filename = file.path(fig_path, "top_rail_occupations_employment-xaxis.pdf"),
+  plot = p1,
+  width = 12,
+  height = 8
+)
+
+p1
+```
+

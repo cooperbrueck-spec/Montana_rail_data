@@ -1,0 +1,1004 @@
+---
+title: "Montana_rail_county"
+author: "Cooper Brueck"
+date: "2026-03-08"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+Sys.getenv("CENSUS_API_KEY")
+```
+We attempt to get County level data however information is supressed from census reports and supressed from bls reports. This is common in rail industry particularly in rural areas. The reason is often in one county there might only be one company and if the publish the data other companies would no exactly how many people in the company exactly what the people are paid and it would violate confidentiallit. We propose a new way we will map NAIS codes 48-49 to rail network to indentify clusters in rail employment. 
+
+```{r}
+library(censusapi)
+library(tidyverse)
+library(tidycensus)
+
+options(tigris_use_cache = TRUE)
+
+rail_cbp_test <- getCensus(
+  name = "2022/cbp",
+  vars = c("NAME", "NAICS2017", "EMP", "ESTAB", "LFO", "EMPSZES"),
+  region = "county:*",
+  regionin = "state:30"
+)
+
+rail_cbp_test <- as_tibble(rail_cbp_test)
+
+glimpse(rail_cbp_test)
+
+unique(rail_cbp_test$NAICS2017)[1:50]
+
+rail_cbp_test |>
+  filter(str_detect(NAICS2017, "^48"))
+
+rail_cbp_filtered <- rail_cbp_test |>
+  filter(str_starts(NAICS2017, "482"))
+
+rail_cbp_filtered
+
+rail_cbp_test %>%
+  filter(str_detect(NAICS2017, "482")) %>%
+  distinct(NAICS2017) %>%
+  arrange(NAICS2017)
+
+rail_cbp_test %>%
+  filter(str_starts(NAICS2017, "482")) %>%
+  distinct(NAICS2017)
+```
+Attempt number 2:
+
+```{r}
+library(tigris)
+library(sf)
+
+mt_counties <- counties(
+  state = "MT",
+  cb = TRUE,
+  class = "sf"
+)
+
+mt_counties
+
+rail_cbp_test %>%
+  distinct(LFO, EMPSZES) %>%
+  arrange(LFO, EMPSZES)
+
+transport_cbp <- rail_cbp_test %>%
+  filter(
+    NAICS2017 == "48-49",
+    LFO == 1,
+    EMPSZES == "001"
+  ) %>%
+  select(state, county, NAME, EMP, ESTAB, NAICS2017)
+
+mt_counties_data <- mt_counties %>%
+  left_join(transport_cbp, by = c("STATEFP" = "state", "COUNTYFP" = "county"))
+
+names(mt_counties_data)
+summary(mt_counties_data$EMP)
+
+```
+```{r}
+# Results 
+library(ggplot2)
+library(sf)
+
+ggplot(mt_counties_data) +
+  geom_sf(aes(fill = EMP), color = "white", linewidth = 0.2) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey80"
+  ) +
+  labs(
+    title = "Transportation and Warehousing Employment by County in Montana",
+    subtitle = "Proxy for freight and rail logistics activity",
+    fill = "Employees"
+  ) +
+  theme_minimal()
+```
+```{r}
+# Combine transportation employment with rail infrastructure map to identify clusters
+
+library(sf)
+
+unzip(
+  "C:/Users/coope/OneDrive/Western_transportation_institute/Data/NTAD_North_American_Rail_Network_Lines_6760165070091449209.zip",
+  exdir = "C:/Users/coope/OneDrive/Western_transportation_institute/Data/rail_network"
+)
+list.files(
+  "C:/Users/coope/OneDrive/Western_transportation_institute/Data/rail_network",
+  recursive = TRUE
+)
+rail_lines <- st_read(
+  "C:/Users/coope/OneDrive/Western_transportation_institute/Data/rail_network/North_American_Rail_Network_Lines.shp"
+)
+
+mt_rail_lines <- rail_lines %>%
+  filter(STATEAB == "MT")
+
+
+ggplot() +
+  geom_sf(data = mt_counties_data, aes(fill = EMP), color = "white", linewidth = 0.2) +
+  geom_sf(data = mt_rail_lines, color = "black", linewidth = 0.3) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey80"
+  ) +
+  labs(
+    title = "Transportation Employment and Rail Infrastructure in Montana",
+    subtitle = "County transportation employment with rail network overlay",
+    fill = "Employees"
+  ) +
+  theme_minimal()
+```
+```{r}
+cluster_counties <- mt_counties_data %>%
+  filter(EMP > median(EMP, na.rm = TRUE)) %>%
+  select(NAME.x, EMP)
+
+cluster_counties
+
+# Make sure CRS matches
+mt_rail_lines <- st_transform(mt_rail_lines, st_crs(mt_counties_data))
+
+# Intersect rail lines with counties so each segment is split by county
+rail_by_county <- st_intersection(
+  mt_rail_lines,
+  mt_counties_data %>% select(NAME.x)
+)
+
+# Sum rail miles within each county
+county_rail_miles <- rail_by_county %>%
+  st_drop_geometry() %>%
+  group_by(NAME.x) %>%
+  summarise(rail_miles = sum(MILES, na.rm = TRUE)) %>%
+  arrange(desc(rail_miles))
+
+mt_counties_data <- mt_counties_data %>%
+  left_join(county_rail_miles, by = "NAME.x")
+
+mt_counties_data 
+
+rail_clusters <- mt_counties_data %>%
+  filter(
+    EMP > median(EMP, na.rm = TRUE),
+    rail_miles > median(rail_miles, na.rm = TRUE)
+  )
+
+rail_clusters %>%
+  st_drop_geometry() %>%
+  select(NAME.x, EMP, rail_miles)
+
+ggplot() +
+  geom_sf(data = mt_counties_data, fill = "grey90", color = "white") +
+  geom_sf(data = rail_clusters, fill = "orange", color = "white") +
+  geom_sf(data = mt_rail_lines, color = "black", linewidth = 0.3) +
+  labs(
+    title = "Rail Industry Clusters in Montana",
+    subtitle = "Counties with above-median transportation employment and rail line density"
+  ) +
+  theme_minimal()
+
+# Create centroids for cleaner labels
+cluster_labels <- st_centroid(rail_clusters)
+
+p3 <- ggplot() +
+  geom_sf(data = mt_counties_data, fill = "grey90", color = "white") +
+  geom_sf(data = rail_clusters, fill = "orange", color = "white") +
+  geom_sf(data = mt_rail_lines, color = "black", linewidth = 0.3) +
+  geom_sf_text(
+    data = cluster_labels,
+    aes(label = NAME.x),
+    size = 3
+  ) +
+  labs(
+    title = "Rail Industry Clusters in Montana",
+    subtitle = "Counties with above-median transportation employment and rail line density"
+  ) +
+  theme_minimal()
+
+p3
+```
+
+
+
+```{r}
+
+fig_path <- "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures"
+
+# Figure 1
+p1 <- ggplot(mt_counties_data) +
+  geom_sf(aes(fill = EMP), color = "white", linewidth = 0.2) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey80"
+  ) +
+  labs(
+    title = "Transportation and Warehousing Employment by County in Montana",
+    subtitle = "Proxy for freight and rail logistics activity",
+    fill = "Employees"
+  ) +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "transportation_employment_county_map.pdf"),
+  plot = p1,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+# figure 2
+p2 <- ggplot() +
+  geom_sf(data = mt_counties_data, aes(fill = EMP), color = "white", linewidth = 0.2) +
+  geom_sf(data = mt_rail_lines, color = "black", linewidth = 0.3) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey80"
+  ) +
+  labs(
+    title = "Transportation Employment and Rail Infrastructure in Montana",
+    subtitle = "County transportation employment with rail network overlay",
+    fill = "Employees"
+  ) +
+  theme_minimal()
+
+ggsave(
+  filename = file.path(fig_path, "transportation_employment_with_rail.pdf"),
+  plot = p2,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+# figure 3
+ggsave(
+  filename = "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures/montana_rail_clusters_labeled.pdf",
+  plot = p3,
+  width = 8,
+  height = 6,
+  dpi = 300
+)
+```
+
+```{r}
+# Population denisity map
+
+library(sf)
+library(tidyverse)
+library(tidycensus)
+library(ggplot2)
+library(scales)
+
+# Get Montana county population
+mt_pop <- get_acs(
+  geography = "county",
+  state = "MT",
+  variables = "B01003_001",
+  year = 2023,
+  survey = "acs5"
+) %>%
+  select(GEOID, NAME, population = estimate)
+
+# Join population to counties
+mt_counties_pop <- mt_counties %>%
+  left_join(mt_pop, by = "GEOID")
+
+# Continuous population map
+p_pop = ggplot(mt_counties_pop) +
+  geom_sf(aes(fill = population), color = "white", linewidth = 0.2) +
+  geom_sf_text(
+    data = county_labels,
+    aes(label = NAME),
+    size = 2
+  ) +
+  scale_fill_gradientn(
+    colors = c("blue", "yellow", "red"),
+    na.value = "grey80",
+    labels = comma
+  ) +
+  labs(
+    title = "Montana County Population",
+    subtitle = "ACS 5-year estimate, 2023",
+    fill = "Population"
+  ) +
+  theme_minimal()
+
+# Population density map
+
+# Population density is calculated by joining county population estimates from the ACS
+# to the Montana county shapefile, projecting the county polygons to a CRS that allows
+# accurate area measurement, computing each county's area in square miles from the
+# shapefile geometry, and dividing population by county area to obtain residents per square mile.
+
+# Project before calculating area
+mt_counties_density <- mt_counties_pop %>%
+  st_transform(5070) %>%
+  mutate(
+    area_sq_miles = as.numeric(st_area(geometry)) / 2589988.11,
+    pop_density = population / area_sq_miles
+  )
+
+# Continuous density map
+p_density= ggplot(mt_counties_density) +
+  geom_sf(aes(fill = pop_density), color = "white", linewidth = 0.2) +
+  geom_sf_text(
+    data = county_labels,
+    aes(label = NAME),
+    size = 2
+  ) +
+  scale_fill_gradientn(
+    colors = c("blue", "yellow", "red"),
+    na.value = "grey80",
+    labels = comma
+  ) +
+  labs(
+    title = "Montana Population Density by County",
+    subtitle = "Residents per square mile, ACS 5-year estimate, 2023",
+    fill = "People per\nsq. mile"
+  ) +
+  theme_minimal()
+```
+```{r}
+library(sf)
+library(tidyverse)
+library(tidycensus)
+library(ggplot2)
+library(scales)
+library(patchwork)
+
+# -------------------------------------------------
+# Montana county demographic maps from ACS 5-year
+# -------------------------------------------------
+
+# 1. Median age
+mt_age <- get_acs(
+  geography = "county",
+  state = "MT",
+  variables = "B01002_001",
+  year = 2023,
+  survey = "acs5"
+) %>%
+  select(GEOID, median_age = estimate)
+
+# 2. Unemployment counts and rate
+# B23025_003 = civilian labor force
+# B23025_005 = unemployed
+mt_unemp <- get_acs(
+  geography = "county",
+  state = "MT",
+  variables = c(
+    labor_force = "B23025_003",
+    unemployed  = "B23025_005"
+  ),
+  year = 2023,
+  survey = "acs5"
+) %>%
+  select(GEOID, variable, estimate) %>%
+  pivot_wider(names_from = variable, values_from = estimate) %>%
+  mutate(
+    unemployment_rate = (unemployed / labor_force) * 100
+  )
+
+# 3. Bachelor's degree or higher
+# B15003_001 = total population 25 years and over
+# B15003_022 = bachelor's degree
+# B15003_023 = master's degree
+# B15003_024 = professional school degree
+# B15003_025 = doctorate degree
+mt_edu <- get_acs(
+  geography = "county",
+  state = "MT",
+  variables = c(
+    total_25_plus = "B15003_001",
+    bachelors     = "B15003_022",
+    masters       = "B15003_023",
+    professional  = "B15003_024",
+    doctorate     = "B15003_025"
+  ),
+  year = 2023,
+  survey = "acs5"
+) %>%
+  select(GEOID, variable, estimate) %>%
+  pivot_wider(names_from = variable, values_from = estimate) %>%
+  mutate(
+    ba_or_higher = ((bachelors + masters + professional + doctorate) / total_25_plus) * 100
+  )
+
+# -------------------------------------------------
+# Join all demographics to county shapefile
+# -------------------------------------------------
+
+mt_demo_maps <- mt_counties %>%
+  left_join(mt_age, by = "GEOID") %>%
+  left_join(mt_unemp %>% select(GEOID, unemployment_rate), by = "GEOID") %>%
+  left_join(mt_edu %>% select(GEOID, ba_or_higher), by = "GEOID")
+
+# -------------------------------------------------
+# Common map theme
+# -------------------------------------------------
+
+map_theme <- theme_minimal() +
+  theme(
+    panel.grid = element_blank(),
+    axis.text = element_blank(),
+    axis.title = element_blank(),
+    axis.ticks = element_blank()
+  )
+
+# -------------------------------------------------
+# Map 1: Median age
+# -------------------------------------------------
+
+county_labels <- st_centroid(mt_demo_maps)
+
+p_age <- ggplot(mt_demo_maps) +
+  geom_sf(aes(fill = median_age), color = "white", linewidth = 0.2) +
+  geom_sf_text(
+    data = county_labels,
+    aes(label = NAME),
+    size = 2
+  ) +
+  scale_fill_gradientn(
+    colors = c("blue", "yellow", "red"),
+    na.value = "grey80"
+  ) +
+  labs(
+    title = "Montana County Median Age",
+    subtitle = "ACS 5-year estimate, 2023",
+    fill = "Years"
+  ) +
+  map_theme
+
+# -------------------------------------------------
+# Map 2: Unemployment rate
+# -------------------------------------------------
+
+p_unemp <- ggplot(mt_demo_maps) +
+  geom_sf(aes(fill = unemployment_rate), color = "white", linewidth = 0.2) +
+  geom_sf_text(
+    data = county_labels,
+    aes(label = NAME),
+    size = 2
+  ) +
+  scale_fill_gradientn(
+    colors = c("blue", "yellow", "red"),
+    na.value = "grey80",
+    labels = label_number(accuracy = 0.1, suffix = "%")
+  ) +
+  labs(
+    title = "Montana County Unemployment Rate",
+    subtitle = "ACS 5-year estimate, 2023",
+    fill = "Rate"
+  ) +
+  map_theme
+
+# -------------------------------------------------
+# Map 3: Bachelor's degree or higher
+# -------------------------------------------------
+
+p_edu <- ggplot(mt_demo_maps) +
+  geom_sf(aes(fill = ba_or_higher), color = "white", linewidth = 0.2) +
+  geom_sf_text(
+    data = county_labels,
+    aes(label = NAME),
+    size = 2
+  ) +
+  scale_fill_gradientn(
+    colors = c("blue", "yellow", "red"),
+    na.value = "grey80",
+    labels = label_number(accuracy = 0.1, suffix = "%")
+  ) +
+  labs(
+    title = "Montana County Bachelor's Degree or Higher",
+    subtitle = "Population age 25+, ACS 5-year estimate, 2023",
+    fill = "Percent"
+  ) +
+  map_theme
+
+# Print maps one at a time
+p_age
+p_unemp
+p_edu
+
+```
+
+```{r}
+# Save Maps on county demographics
+#Note I will organize into subfolders later
+
+fig_path <- "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures"
+
+ggsave(
+  filename = file.path(fig_path, "mt_county_population_map.png"),
+  plot = p_pop,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+ggsave(
+  filename = file.path(fig_path, "mt_county_population_density_map.png"),
+  plot = p_density,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+ggsave(
+  filename = file.path(fig_path, "mt_county_median_age_map.png"),
+  plot = p_age,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+ggsave(
+  filename = file.path(fig_path, "mt_county_unemployment_map.png"),
+  plot = p_unemp,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+
+ggsave(
+  filename = file.path(fig_path, "mt_county_education_map.png"),
+  plot = p_edu,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+```
+
+```{r}
+# Detailed summary tables for education and Age demographics
+
+library(tidyverse)
+library(tidycensus)
+library(scales)
+
+mt_age_detail <- get_acs(
+  geography = "county",
+  state = "MT",
+  variables = c(
+    total_pop = "B01001_001",
+
+    # Male
+    m_under5   = "B01001_003",
+    m_5_9      = "B01001_004",
+    m_10_14    = "B01001_005",
+    m_15_17    = "B01001_006",
+    m_18_19    = "B01001_007",
+    m_20       = "B01001_008",
+    m_21       = "B01001_009",
+    m_22_24    = "B01001_010",
+    m_25_29    = "B01001_011",
+    m_30_34    = "B01001_012",
+    m_35_39    = "B01001_013",
+    m_40_44    = "B01001_014",
+    m_45_49    = "B01001_015",
+    m_50_54    = "B01001_016",
+    m_55_59    = "B01001_017",
+    m_60_61    = "B01001_018",
+    m_62_64    = "B01001_019",
+    m_65_66    = "B01001_020",
+    m_67_69    = "B01001_021",
+    m_70_74    = "B01001_022",
+    m_75_79    = "B01001_023",
+    m_80_84    = "B01001_024",
+    m_85_plus  = "B01001_025",
+
+    # Female
+    f_under5   = "B01001_027",
+    f_5_9      = "B01001_028",
+    f_10_14    = "B01001_029",
+    f_15_17    = "B01001_030",
+    f_18_19    = "B01001_031",
+    f_20       = "B01001_032",
+    f_21       = "B01001_033",
+    f_22_24    = "B01001_034",
+    f_25_29    = "B01001_035",
+    f_30_34    = "B01001_036",
+    f_35_39    = "B01001_037",
+    f_40_44    = "B01001_038",
+    f_45_49    = "B01001_039",
+    f_50_54    = "B01001_040",
+    f_55_59    = "B01001_041",
+    f_60_61    = "B01001_042",
+    f_62_64    = "B01001_043",
+    f_65_66    = "B01001_044",
+    f_67_69    = "B01001_045",
+    f_70_74    = "B01001_046",
+    f_75_79    = "B01001_047",
+    f_80_84    = "B01001_048",
+    f_85_plus  = "B01001_049"
+  ),
+  year = 2023,
+  survey = "acs5"
+) %>%
+  select(GEOID, NAME, variable, estimate) %>%
+  pivot_wider(names_from = variable, values_from = estimate) %>%
+  mutate(
+    under_18 =
+      m_under5 + m_5_9 + m_10_14 + m_15_17 +
+      f_under5 + f_5_9 + f_10_14 + f_15_17,
+
+    age_18_24 =
+      m_18_19 + m_20 + m_21 + m_22_24 +
+      f_18_19 + f_20 + f_21 + f_22_24,
+
+    age_25_44 =
+      m_25_29 + m_30_34 + m_35_39 + m_40_44 +
+      f_25_29 + f_30_34 + f_35_39 + f_40_44,
+
+    age_45_64 =
+      m_45_49 + m_50_54 + m_55_59 + m_60_61 + m_62_64 +
+      f_45_49 + f_50_54 + f_55_59 + f_60_61 + f_62_64,
+
+    age_65_plus =
+      m_65_66 + m_67_69 + m_70_74 + m_75_79 + m_80_84 + m_85_plus +
+      f_65_66 + f_67_69 + f_70_74 + f_75_79 + f_80_84 + f_85_plus
+  ) %>%
+  mutate(
+    `Under 18 (%)`    = round(100 * under_18 / total_pop, 1),
+    `18 to 24 (%)`    = round(100 * age_18_24 / total_pop, 1),
+    `25 to 44 (%)`    = round(100 * age_25_44 / total_pop, 1),
+    `45 to 64 (%)`    = round(100 * age_45_64 / total_pop, 1),
+    `65 and over (%)` = round(100 * age_65_plus / total_pop, 1)
+  ) %>%
+  transmute(
+    county = str_remove(NAME, ", Montana"),
+    `Total population` = comma(total_pop),
+    `Under 18 (%)`,
+    `18 to 24 (%)`,
+    `25 to 44 (%)`,
+    `45 to 64 (%)`,
+    `65 and over (%)`
+  ) %>%
+  arrange(county)
+
+mt_age_detail
+
+mt_edu_detail <- get_acs(
+  geography = "county",
+  state = "MT",
+  variables = c(
+    total_25_plus = "B15003_001",
+    no_schooling  = "B15003_002",
+    nursery       = "B15003_003",
+    kindergarten  = "B15003_004",
+    grade_1       = "B15003_005",
+    grade_2       = "B15003_006",
+    grade_3       = "B15003_007",
+    grade_4       = "B15003_008",
+    grade_5       = "B15003_009",
+    grade_6       = "B15003_010",
+    grade_7       = "B15003_011",
+    grade_8       = "B15003_012",
+    grade_9       = "B15003_013",
+    grade_10      = "B15003_014",
+    grade_11      = "B15003_015",
+    grade_12_no_diploma = "B15003_016",
+    hs_grad       = "B15003_017",
+    ged           = "B15003_018",
+    some_college_lt1 = "B15003_019",
+    some_college_gt1 = "B15003_020",
+    associate     = "B15003_021",
+    bachelors     = "B15003_022",
+    masters       = "B15003_023",
+    professional  = "B15003_024",
+    doctorate     = "B15003_025"
+  ),
+  year = 2023,
+  survey = "acs5"
+) %>%
+  select(GEOID, NAME, variable, estimate) %>%
+  pivot_wider(names_from = variable, values_from = estimate) %>%
+  mutate(
+    less_than_hs =
+      no_schooling + nursery + kindergarten + grade_1 + grade_2 + grade_3 +
+      grade_4 + grade_5 + grade_6 + grade_7 + grade_8 + grade_9 +
+      grade_10 + grade_11 + grade_12_no_diploma,
+    high_school =
+      hs_grad + ged,
+    some_college_assoc =
+      some_college_lt1 + some_college_gt1 + associate,
+    bachelors_only =
+      bachelors,
+    grad_prof =
+      masters + professional + doctorate
+  ) %>%
+  mutate(
+    `Less than high school (%)`      = round(100 * less_than_hs / total_25_plus, 1),
+    `High school (%)`                = round(100 * high_school / total_25_plus, 1),
+    `Some college or associate (%)`  = round(100 * some_college_assoc / total_25_plus, 1),
+    `Bachelor's degree (%)`          = round(100 * bachelors_only / total_25_plus, 1),
+    `Graduate/professional (%)`      = round(100 * grad_prof / total_25_plus, 1)
+  ) %>%
+  transmute(
+    county = str_remove(NAME, ", Montana"),
+    `Population age 25+` = comma(total_25_plus),
+    `Less than high school (%)`,
+    `High school (%)`,
+    `Some college or associate (%)`,
+    `Bachelor's degree (%)`,
+    `Graduate/professional (%)`
+  ) %>%
+  arrange(county)
+
+mt_edu_detail
+
+library(writexl)
+
+table_path <- "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Tables"
+
+write_xlsx(
+  mt_age_detail,
+  path = file.path(table_path, "mt_county_age_detail.xlsx")
+)
+
+write_xlsx(
+  mt_edu_detail,
+  path = file.path(table_path, "mt_county_education_detail.xlsx")
+)
+```
+
+```{r}
+library(dplyr)
+library(sf)
+library(openxlsx)
+
+# standardize main owner field
+mt_rail_lines_clean <- mt_rail_lines |>
+  mutate(
+    RROWNER1 = ifelse(
+      grepl("MRL|Montana Rail Link", RROWNER1, ignore.case = TRUE),
+      "BNSF Railway",
+      RROWNER1
+    ),
+    MILES = as.numeric(MILES)
+  )
+
+# total freight rail miles
+total_freight_miles <- mt_rail_lines_clean |>
+  st_drop_geometry() |>
+  summarize(total_miles = sum(MILES, na.rm = TRUE)) |>
+  pull(total_miles)
+
+# number of railroads
+num_railroads <- mt_rail_lines_clean |>
+  st_drop_geometry() |>
+  filter(!is.na(RROWNER1), RROWNER1 != "") |>
+  distinct(RROWNER1) |>
+  nrow()
+
+# final table
+table8_mt <- tibble(
+  Metric = c("Freight Railroad Miles", "Number of Railroads"),
+  Value = c(round(total_freight_miles, 0), num_railroads)
+)
+
+table8_mt
+
+# save to excel
+write.xlsx(
+  table8_mt,
+  file = "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Tables/Task_Table8_MT_Railroads_and_Freight_Rail_Miles.xlsx",
+  rowNames = FALSE
+)
+```
+
+
+```{r}
+mt_rail_lines |>
+  distinct(RROWNER1) |>
+  arrange(RROWNER1)
+
+library(dplyr)
+library(sf)
+
+rail_miles_by_line <- mt_rail_lines |>
+  st_transform(32100) |> 
+  mutate(miles = as.numeric(st_length(geometry)) / 1609.344) |>
+  st_drop_geometry() |>
+  group_by(RROWNER1) |>
+  summarise(total_miles = sum(miles, na.rm = TRUE)) |>
+  arrange(desc(total_miles))
+
+rail_miles_by_line
+```
+```{r}
+library(sf)
+library(dplyr)
+library(ggplot2)
+library(scales)
+
+# -------------------------------------------------------------------
+# 1. Load reservations shapefile
+# -------------------------------------------------------------------
+mt_reservations <- st_read(
+  "C:/Users/coope/OneDrive/Western_transportation_institute/Data/cb_2023_us_aiannh_500k/cb_2023_us_aiannh_500k.shp",
+  quiet = TRUE
+)
+
+# Match CRS to county data
+mt_reservations <- mt_reservations |>
+  st_transform(st_crs(mt_counties_data))
+
+# Keep reservation polygons only
+mt_reservations <- mt_reservations |>
+  filter(grepl("Reservation", NAME))
+
+# Clip to Montana
+mt_reservations <- st_intersection(
+  mt_reservations,
+  st_union(mt_counties_data)
+)
+
+# -------------------------------------------------------------------
+# 2. Create labels
+# -------------------------------------------------------------------
+county_labels <- st_centroid(mt_counties_data)
+
+reservation_labels <- st_point_on_surface(mt_reservations) |>
+  mutate(
+    reservation_label = gsub(" Reservation", "", NAME)
+  )
+
+# -------------------------------------------------------------------
+# 3. Plot
+# -------------------------------------------------------------------
+p_res_emp <- ggplot() +
+  geom_sf(
+    data = mt_counties_data,
+    aes(fill = EMP),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  geom_sf(
+    data = mt_rail_lines,
+    color = "black",
+    linewidth = 0.3
+  ) +
+  geom_sf(
+    data = mt_reservations,
+    fill = NA,
+    color = "blue",
+    linewidth = 0.8,
+    linetype = "dashed"
+  ) +
+  geom_sf_text(
+    data = county_labels,
+    aes(label = NAME.x),
+    size = 2.5,
+    color = "black"
+  ) +
+  geom_sf_text(
+    data = reservation_labels,
+    aes(label = reservation_label),
+    size = 3,
+    color = "blue",
+    fontface = "bold"
+  ) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey80",
+    labels = comma
+  ) +
+  labs(
+    title = "Transportation Employment, Rail Lines, and Reservations in Montana",
+    subtitle = "Counties shaded by transportation and warehousing employment; reservations outlined in blue",
+    fill = "Employment"
+  ) +
+  theme_minimal()
+
+p_res_emp
+```
+```{r}
+library(sf)
+library(dplyr)
+library(ggplot2)
+
+# -------------------------------------------------------------------
+# 1. Read reservation shapefile
+# -------------------------------------------------------------------
+mt_reservations <- st_read(
+  "C:/Users/coope/OneDrive/Western_transportation_institute/Data/cb_2023_us_aiannh_500k/cb_2023_us_aiannh_500k.shp",
+  quiet = TRUE
+)
+
+mt_reservations <- mt_reservations |>
+  st_transform(st_crs(mt_counties_data))
+
+# -------------------------------------------------------------------
+# 2. Keep only Montana reservation features
+# -------------------------------------------------------------------
+mt_outline <- st_union(mt_counties_data)
+
+mt_reservations_mt <- mt_reservations |>
+  st_intersection(mt_outline) |>
+  filter(NAME != "Turtle Mountain")
+
+# -------------------------------------------------------------------
+# 3. Read rail lines
+# -------------------------------------------------------------------
+mt_rail_lines <- st_read(
+  "C:/Users/coope/OneDrive/Western_transportation_institute/Data/rail_network/North_American_Rail_Network_Lines.shp",
+  quiet = TRUE
+) |>
+  st_transform(st_crs(mt_counties_data))
+
+# Keep only rail lines intersecting Montana
+mt_rail_lines <- mt_rail_lines |>
+  st_intersection(mt_outline)
+
+
+# -------------------------------------------------------------------
+# 4. Plot
+# -------------------------------------------------------------------
+p_res_rail <- ggplot() +
+  geom_sf(
+    data = mt_counties_data,
+    fill = "grey96",
+    color = "grey55",
+    linewidth = 0.35
+  ) +
+  geom_sf(
+    data = mt_rail_lines,
+    color = "red",
+    linewidth = 1,
+    alpha = 0.5
+  ) +
+  geom_sf(
+    data = mt_reservations_mt,
+    aes(fill = NAME),
+    color = "black",
+    alpha = 0.8,
+    linewidth = 0.5
+  ) +
+  geom_sf(
+    data = mt_outline,
+    fill = NA,
+    color = "black",
+    linewidth = 0.6
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Blackfeet" = "#E69F00",
+      "Crow" = "#56B4E9",
+      "Flathead" = "#009E73",
+      "Fort Belknap" = "#F0E442",
+      "Fort Peck" = "#0072B2",
+      "Northern Cheyenne" = "#D55E00",
+      "Rocky Boy's" = "#CC79A7"
+    )
+  ) +
+  labs(
+    title = "Native American Reservations in Montana",
+    subtitle = "Reservation areas highlighted over Montana counties and rail lines (red)",
+    fill = "Reservation"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(size = 10),
+    legend.text = element_text(size = 9),
+    panel.grid.major = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+
+p_res_rail
+
+ggsave(
+  filename = "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures/montana_reservations_rail.pdf",
+  plot = p_res_rail,
+  width = 10,
+  height = 7,
+  dpi = 300
+)
+```
+

@@ -1,0 +1,104 @@
+---
+title: "Montana_rail_data_figure_3"
+author: "Cooper Brueck"
+date: "2026-03-28"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(readr)
+library(dplyr)
+
+df0 <- read_csv("C:/Users/coope/OneDrive/Western_transportation_institute/Data/30000.csv")
+df1 <- read_csv("C:/Users/coope/OneDrive/Western_transportation_institute/Data/30000 (1).csv")
+df2 <- read_csv("C:/Users/coope/OneDrive/Western_transportation_institute/Data/30000 (2).csv")
+df3 <- read_csv("C:/Users/coope/OneDrive/Western_transportation_institute/Data/30000 (3).csv")
+df4 <- read_csv("C:/Users/coope/OneDrive/Western_transportation_institute/Data/30000 (4).csv")
+df5 <- read_csv("C:/Users/coope/OneDrive/Western_transportation_institute/Data/30000 (5).csv")
+
+df0 <- df0 |> mutate(year = 2019)
+df1 <- df1 |> mutate(year = 2020)
+df2 <- df2 |> mutate(year = 2021)
+df3 <- df3 |> mutate(year = 2022)
+df4 <- df4 |> mutate(year = 2023)
+df5 <- df5 |> mutate(year = 2024)
+
+df_all <- bind_rows(df0, df1, df2, df3, df4, df5)
+
+library(dplyr)
+library(ggplot2)
+library(stringr)
+library(scales)
+
+figure_data <- df_all |>
+  mutate(industry_code = as.character(industry_code)) |>
+  filter(
+    (industry_code == "237310" & agglvl_code == 58) |
+    (industry_code == "42482"  & agglvl_code == 57) |
+    (industry_code == "484"    & agglvl_code == 55) |
+    (industry_code == "485"    & agglvl_code == 55) |
+    (industry_code == "488"    & agglvl_code == 55)
+  ) |>
+  mutate(
+    Industry = case_when(
+      industry_code == "237310" ~ "Highway Construction",
+      industry_code == "42482"  ~ "Rail",
+      industry_code == "484"    ~ "Trucking",
+      industry_code == "485"    ~ "Transit",
+      industry_code == "488"    ~ "Support Activities"
+    )
+  ) |>
+  select(year, Industry, annual_avg_emplvl) |>
+  rename(Employment = annual_avg_emplvl) |>
+  arrange(Industry, year)
+
+p <- ggplot(figure_data, aes(x = year, y = Employment, color = Industry, group = Industry)) +
+  geom_line(linewidth = 1.3) +
+  geom_point(size = 3) +
+  scale_color_manual(
+    values = c(
+      "Highway Construction" = "#E76F61",
+      "Rail" = "#9A9500",
+      "Support Activities" = "#00A676",
+      "Transit" = "#1DA1E2",
+      "Trucking" = "#D96AE6"
+    ),
+    breaks = c("Highway Construction", "Rail", "Support Activities", "Transit", "Trucking")
+  ) +
+  scale_x_continuous(
+    breaks = sort(unique(figure_data$year))
+  ) +
+  scale_y_continuous(
+    labels = comma
+  ) +
+  labs(
+    title = "Employment Trends in Transportation Industries in Montana",
+    x = "Year",
+    y = "Annual Average Employment",
+    color = "Industry"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(size = 10, face = "bold", hjust = 0.5),
+    axis.title = element_text(size = 10),
+    axis.text = element_text(size = 10),
+    legend.title = element_text(size = 10),
+    legend.text = element_text(size = 8),
+    legend.position = "right",
+    panel.grid.minor = element_blank()
+  )
+
+p
+
+ggsave(
+  filename = "C:/Users/coope/OneDrive/Western_transportation_institute/Results/Figures/Task_Figure3_MT_Employment_Trends_LinePlot.pdf",
+  plot = p,
+  width = 11,
+  height = 8.5
+)
+```
+

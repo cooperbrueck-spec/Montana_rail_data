@@ -1,0 +1,11 @@
+occ_code,occ_title_research,occ_label,major_group,sort_level
+00-0000,All Occupations,All Occupations (00-0000),00,1
+11-0000,Management Occupations,Management (11-0000),11,2
+43-0000,Office and Administrative Support Occupations,Admin Support (43-0000),43,2
+47-0000,Construction and Extraction Occupations,Construction (47-0000),47,2
+47-4061,Rail-Track Laying and Maintenance Equipment Operators,Track Equipment Operators (47-4061),47,3
+49-0000,"Installation, Maintenance, and Repair Occupations",Maintenance & Repair (49-0000),49,2
+53-0000,Transportation and Material Moving Occupations,Transport & Material Moving (53-0000),53,2
+53-1047,"First-Line Supervisors of Transportation and Material Moving Workers, Except Aircraft Cargo Handling Supervisors",Supervisors (Transport) (53-1047),53,3
+53-4011,Locomotive Engineers,Locomotive Engineers (53-4011),53,3
+53-4031,Railroad Conductors and Yardmasters,Conductors & Yardmasters (53-4031),53,3
